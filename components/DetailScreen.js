@@ -7,10 +7,8 @@ import {
   TouchableOpacity,
   StyleSheet,
   Dimensions,
-  PermissionsAndroid,
   Platform,
   Alert,
-  Linking,
 } from 'react-native';
 import Feather from 'react-native-vector-icons/Feather';
 import { CameraRoll } from '@react-native-camera-roll/camera-roll';
@@ -24,7 +22,8 @@ import {
   RESULTS,
 } from 'react-native-permissions';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import RNFS from 'react-native-fs'; // Added for file size calculation
+import RNFS from 'react-native-fs';
+import MediaStore from '@kunalukey/react-native-mediastore'; // For MediaStore deletions
 
 const { width: screenWidth, height: screenHeight } = Dimensions.get('window');
 
@@ -68,101 +67,79 @@ const DetailScreen = ({ route, navigation }) => {
   const requestPermission = async () => {
     try {
       if (Platform.OS === 'android') {
-        let permissions = [];
-        if (Platform.Version >= 33) {
-          permissions = [PERMISSIONS.ANDROID.READ_MEDIA_IMAGES];
-        } else if (Platform.Version >= 30) {
-          permissions = [
-            PERMISSIONS.ANDROID.READ_EXTERNAL_STORAGE,
-            PERMISSIONS.ANDROID.WRITE_EXTERNAL_STORAGE,
-          ];
-        } else {
-          permissions = [
-            PERMISSIONS.ANDROID.READ_EXTERNAL_STORAGE,
-            PERMISSIONS.ANDROID.WRITE_EXTERNAL_STORAGE,
-          ];
-        }
-        const validPermissions = permissions.filter(
-          permission => permission != null,
-        );
-        for (const permission of validPermissions) {
-          try {
-            const result = await check(permission);
-            if (result === RESULTS.DENIED) {
-              const requestResult = await request(permission);
-              if (requestResult !== RESULTS.GRANTED) {
-                Alert.alert(
-                  'Permission Required',
-                  'Please enable storage access in Settings to delete photos',
-                  [
-                    { text: 'Cancel', style: 'cancel' },
-                    { text: 'Open Settings', onPress: openSettings },
-                  ],
-                );
-                return false;
-              }
-            } else if (result === RESULTS.BLOCKED) {
-              Alert.alert(
-                'Permission Required',
-                'Please enable storage access in Settings to delete photos',
-                [
-                  { text: 'Cancel', style: 'cancel' },
-                  { text: 'Open Settings', onPress: openSettings },
-                ],
-              );
-              return false;
-            }
-          } catch (permError) {
-            console.error(`Error checking permission ${permission}:`, permError);
-          }
-        }
-        if (Platform.Version >= 30) {
-          try {
-            const manageStorageResult = await check(
-              PERMISSIONS.ANDROID.MANAGE_EXTERNAL_STORAGE,
+        let permission =
+          Platform.Version >= 33
+            ? PERMISSIONS.ANDROID.READ_MEDIA_IMAGES
+            : PERMISSIONS.ANDROID.READ_EXTERNAL_STORAGE;
+        const result = await check(permission);
+        if (result === RESULTS.DENIED) {
+          const requestResult = await request(permission);
+          if (requestResult !== RESULTS.GRANTED) {
+            Alert.alert(
+              'Permission Required',
+              'Please enable photo access in Settings to manage photos.',
+              [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Open Settings', onPress: openSettings },
+              ],
             );
-            if (manageStorageResult === RESULTS.DENIED) {
-              Alert.alert(
-                'Additional Permission Required',
-                'For Android 11+, you may need to grant "All files access" permission for photo deletion. This will redirect you to settings.',
-                [
-                  { text: 'Cancel', style: 'cancel' },
-                  {
-                    text: 'Open Settings',
-                    onPress: () => Linking.openSettings(),
-                  },
-                ],
-              );
-            }
-          } catch (manageError) {
-            console.log('MANAGE_EXTERNAL_STORAGE not available or not needed');
+            return false;
           }
+        } else if (result === RESULTS.BLOCKED) {
+          Alert.alert(
+            'Permission Blocked',
+            'Photo access is blocked. Please enable it in Settings.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open Settings', onPress: openSettings },
+            ],
+          );
+          return false;
         }
         return true;
       }
-      return true;
+      return true; // iOS doesn't need storage perms for CameraRoll
     } catch (error) {
       console.error('Permission error:', error);
       return false;
     }
   };
 
-  const isDeleteAvailable = () => {
-    return CameraRoll && typeof CameraRoll.deletePhotos === 'function';
+  // Resolve content:// URI to a temporary file path for size calculation
+  const resolveFilePath = async uri => {
+    if (Platform.OS === 'android' && uri.startsWith('content://')) {
+      try {
+        const tempPath = `${RNFS.TemporaryDirectoryPath}/temp_image_${Date.now()}.jpg`;
+        await RNFS.copyFile(uri, tempPath);
+        return tempPath;
+      } catch (error) {
+        console.error('Error resolving content URI:', error);
+        return uri; // Fallback to original URI
+      }
+    }
+    return uri;
   };
 
-  // Function to get file size of a single image
+  // Get file size of a single image
   const getImageFileSize = async uri => {
     try {
-      const stats = await RNFS.stat(uri);
-      return stats.size; // Size in bytes
+      let filePath = uri;
+      if (Platform.OS === 'android' && uri.startsWith('content://')) {
+        filePath = await resolveFilePath(uri);
+      }
+      const stats = await RNFS.stat(filePath);
+      if (stats.isFile()) {
+        return stats.size; // Size in bytes
+      }
+      console.warn(`Path ${filePath} is not a file`);
+      return 0;
     } catch (error) {
       console.error('Error getting file size for', uri, ':', error);
-      return 1024 * 1024; // 1MB fallback
+      return 0; // Avoid fallbacks to ensure accurate sizes
     }
   };
 
-  // Function to format file size
+  // Format file size
   const formatFileSize = bytes => {
     if (bytes === 0) return '0 B';
     const k = 1024;
@@ -171,7 +148,7 @@ const DetailScreen = ({ route, navigation }) => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   };
 
-  // Function to calculate total size of multiple images
+  // Calculate total size of multiple images
   const calculateTotalSize = async imageUris => {
     let totalSize = 0;
     for (const uri of imageUris) {
@@ -181,38 +158,53 @@ const DetailScreen = ({ route, navigation }) => {
     return totalSize;
   };
 
+  // Save photo IDs to AsyncStorage
   const saveAllPhotoIds = async photoArray => {
     try {
-      const ids = photoArray.map(photo => photo.node.id);
+      const ids = photoArray.map(photo => photo.node.id || photo.node.image.uri);
       await AsyncStorage.setItem('savedPhotoIds', JSON.stringify(ids));
-      console.log('Photo IDs saved successfully!');
     } catch (error) {
       console.error('Error saving photo IDs:', error);
     }
   };
 
+  // Delete photos using MediaStore API
+  // const deletePhotosWithMediaStore = async photoUris => {
+  //   try {
+  //     if (Platform.OS === 'android') {
+  //       // Use MediaStore for Android 10+ (scoped storage compliant)
+  //       const result = await MediaStore.deletePhotos(photoUris);
+  //       return result;
+  //     } else {
+  //       // Fallback to CameraRoll for iOS
+  //       await CameraRoll.deletePhotos(photoUris);
+  //       return true;
+  //     }
+  //   } catch (error) {
+  //     console.error('MediaStore deletion error:', error);
+  //     Alert.alert(
+  //       'Deletion Failed',
+  //       'Could not delete photos. They will be hidden instead.',
+  //       [{ text: 'OK', onPress: hideUnstarredPhotos }],
+  //     );
+  //     return false;
+  //   }
+  // };
+
+  const deletePhotosWithMediaStore = async (photoUris) => {
+  try {
+    await CameraRoll.deletePhotos(photoUris);
+    return true;
+  } catch (error) {
+    console.error("Deletion error:", error);
+    return false;
+  }
+};
+
   const deleteUnstarredPhotos = async () => {
     try {
-      if (!isDeleteAvailable()) {
-        Alert.alert(
-          'Feature Not Available',
-          'Photo deletion is not supported. This might be due to:\n\n1. Outdated library version\n2. Platform limitations\n3. Missing permissions\n\nPhotos will be hidden instead.',
-          [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Hide Photos', onPress: hideUnstarredPhotos },
-          ],
-        );
-        return;
-      }
-
       const hasPermission = await requestPermission();
-      if (!hasPermission) {
-        Alert.alert(
-          'Permission Required',
-          'Please grant all required permissions to delete photos.',
-        );
-        return;
-      }
+      if (!hasPermission) return;
 
       const unstarredPhotos = photos.filter(
         (_, index) => !favoritedIndices.has(index),
@@ -224,40 +216,32 @@ const DetailScreen = ({ route, navigation }) => {
         return;
       }
 
-      // Calculate total size of unstarred photos
       const totalSize = await calculateTotalSize(unstarredUris);
       const formattedSize = formatFileSize(totalSize);
 
       Alert.alert(
         'Confirm Delete',
-        `Are you sure you want to permanently delete ${unstarredUris.length} photo(s) from your device? This will free up ${formattedSize} of storage.`,
+        `Are you sure you want to permanently delete ${unstarredUris.length} photo(s)? This will free up ${formattedSize} of storage.`,
         [
           { text: 'Cancel', style: 'cancel' },
           {
             text: 'Delete Permanently',
             style: 'destructive',
             onPress: async () => {
-              try {
-                await CameraRoll.deletePhotos(unstarredUris);
+              const success = await deletePhotosWithMediaStore(unstarredUris);
+              if (success) {
                 const newPhotos = photos.filter((_, index) =>
                   favoritedIndices.has(index),
                 );
                 setPhotos(newPhotos);
-                saveAllPhotoIds(newPhotos);
+                await saveAllPhotoIds(newPhotos);
                 setFavoritedIndices(new Set());
                 setCurrentIndex(0);
                 setMemorySaved(formattedSize);
                 setShowPopup(true);
-              } catch (err) {
-                console.error('Delete error:', err);
-                Alert.alert(
-                  'Deletion Failed',
-                  `Could not delete photos: ${err.message}\n\nWould you like to hide them instead?`,
-                  [
-                    { text: 'Cancel', style: 'cancel' },
-                    { text: 'Hide Photos', onPress: hideUnstarredPhotos },
-                  ],
-                );
+                if (newPhotos.length === 0) {
+                  setTimeout(() => navigation.goBack(), 1000);
+                }
               }
             },
           },
@@ -277,37 +261,64 @@ const DetailScreen = ({ route, navigation }) => {
     setPhotos(starredPhotos);
     setFavoritedIndices(new Set());
     setCurrentIndex(0);
-    const estimatedSizePerPhoto = 2; // Fallback to estimated size for hiding
-    const memorySavedAmount = `${hiddenCount * estimatedSizePerPhoto} MB`;
+    const estimatedSizePerPhoto = 2.5; // Fallback estimate
+    const memorySavedAmount = formatFileSize(
+      hiddenCount * estimatedSizePerPhoto * 1024 * 1024,
+    );
     setMemorySaved(memorySavedAmount);
     setShowPopup(true);
+    saveAllPhotoIds(starredPhotos); // Save remaining photo IDs
   };
 
   const keepAllPhotos = async () => {
-    const starredPhotos = photos.filter((_, index) =>
-      favoritedIndices.has(index),
-    );
-    setPhotos(starredPhotos);
-    setFavoritedIndices(new Set());
-    setCurrentIndex(0);
-    try {
-      const hiddenPhotos = photos.filter(
-        (_, index) => !favoritedIndices.has(index),
-      );
-      const hiddenIds = hiddenPhotos.map(photo => photo.node.id);
-      const existing = await AsyncStorage.getItem('savedPhotoIds');
-      const parsed = existing ? JSON.parse(existing) : [];
-      const combined = [...new Set([...parsed, ...hiddenIds])];
-      await AsyncStorage.setItem('savedPhotoIds', JSON.stringify(combined));
-    } catch (err) {
-      console.error('Error saving hidden IDs:', err);
+    await saveAllPhotoIds(photos);
+    Alert.alert('All Photos Kept', 'All photos will remain in your gallery.', [
+      { text: 'OK', onPress: () => navigation.goBack() },
+    ]);
+  };
+
+  const deleteSinglePhoto = async () => {
+    const currentPhoto = photos[currentIndex];
+    const isFavorited = favoritedIndices.has(currentIndex);
+
+    if (isFavorited) {
+      Alert.alert('Info', 'This photo is starred and will be kept.');
+      return;
     }
-    setTimeout(() => {
-      navigation.goBack();
-    }, 1000);
+
+    const hasPermission = await requestPermission();
+    if (!hasPermission) return;
+
+    const fileSize = await getImageFileSize(currentPhoto.node.image.uri);
+    const formattedSize = formatFileSize(fileSize);
+
     Alert.alert(
-      'All Photos Kept',
-      'All photos remain in your gallery, but unstarred ones are hidden in this app.',
+      'Delete Photo',
+      `Are you sure you want to delete this photo? This will free up ${formattedSize} of storage.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              const uri = currentPhoto.node.image.uri;
+              const success = await deletePhotosWithMediaStore([uri]);
+              if (success) {
+                setPhotos([]);
+                setFavoritedIndices(new Set());
+                setCurrentIndex(0);
+                setMemorySaved(formattedSize);
+                setShowPopup(true);
+                setTimeout(() => navigation.goBack(), 1000);
+              }
+            } catch (err) {
+              console.error('Delete error:', err);
+              Alert.alert('Error', 'Failed to delete the photo.');
+            }
+          },
+        },
+      ],
     );
   };
 
@@ -403,64 +414,7 @@ const DetailScreen = ({ route, navigation }) => {
             {photos.length === 1 ? (
               <TouchableOpacity
                 style={styles.deleteButton}
-                onPress={async () => {
-                  const onlyPhoto = photos[0];
-                  const onlyIndex = 0;
-                  const isFavorited = favoritedIndices.has(onlyIndex);
-                  if (isFavorited) {
-                    Alert.alert(
-                      'Info',
-                      'This photo is starred and will be kept.',
-                    );
-                    return;
-                  }
-                  const hasPermission = await requestPermission();
-                  if (!hasPermission) return;
-
-                  // Calculate file size of the single photo
-                  const fileSize = await getImageFileSize(onlyPhoto.node.image.uri);
-                  const formattedSize = formatFileSize(fileSize);
-
-                  Alert.alert(
-                    'Delete Photo',
-                    `Are you sure you want to delete this photo? This will free up ${formattedSize} of storage.`,
-                    [
-                      { text: 'Cancel', style: 'cancel' },
-                      {
-                        text: 'Delete',
-                        style: 'destructive',
-                        onPress: async () => {
-                          try {
-                            const uri = onlyPhoto.node.image.uri;
-                            const id = onlyPhoto.node.id;
-                            if (isDeleteAvailable()) {
-                              await CameraRoll.deletePhotos([uri]);
-                            }
-                            const existing = await AsyncStorage.getItem(
-                              'savedPhotoIds',
-                            );
-                            const parsed = existing ? JSON.parse(existing) : [];
-                            await AsyncStorage.setItem(
-                              'savedPhotoIds',
-                              JSON.stringify([...parsed, id]),
-                            );
-                            setPhotos([]);
-                            setFavoritedIndices(new Set());
-                            setCurrentIndex(0);
-                            setMemorySaved(formattedSize);
-                            setShowPopup(true);
-                            setTimeout(() => {
-                              navigation.goBack();
-                            }, 1000);
-                          } catch (err) {
-                            console.error('Delete error:', err);
-                            Alert.alert('Error', 'Failed to delete the image.');
-                          }
-                        },
-                      },
-                    ],
-                  );
-                }}
+                onPress={deleteSinglePhoto}
               >
                 <Feather name="trash-2" size={18} color="#fff" />
                 <Text style={styles.buttonText}>Delete</Text>
@@ -502,8 +456,6 @@ const DetailScreen = ({ route, navigation }) => {
     </View>
   );
 };
-
-export default DetailScreen;
 
 const styles = StyleSheet.create({
   container: {
@@ -593,3 +545,5 @@ const styles = StyleSheet.create({
     fontSize: 16,
   },
 });
+
+export default DetailScreen;
